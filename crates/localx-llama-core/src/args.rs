@@ -396,10 +396,19 @@ pub struct MoePlacement {
 impl MoePlacement {
     /// Resolve the per-call values over the model definition's.
     #[must_use]
+    ///
+    /// The layer split and the all-CPU switch are one choice: a call that sets
+    /// either replaces the definition's pair, so a tuned layer split never
+    /// collides with a catalog `CpuMoe`.
     pub fn resolve(def: &ModelDef, p: &LaunchParams) -> Self {
+        let (n_cpu_moe, cpu_moe) = if p.n_cpu_moe.is_some() || p.cpu_moe.is_some() {
+            (p.n_cpu_moe, p.cpu_moe)
+        } else {
+            (def.n_cpu_moe, def.cpu_moe)
+        };
         Self {
-            n_cpu_moe: p.n_cpu_moe.or(def.n_cpu_moe).unwrap_or(0).max(0),
-            cpu_moe: p.cpu_moe.or(def.cpu_moe).unwrap_or(false),
+            n_cpu_moe: n_cpu_moe.unwrap_or(0).max(0),
+            cpu_moe: cpu_moe.unwrap_or(false),
             cache_mib: p.moe_cache_mib.or(def.moe_cache_mib).filter(|mib| *mib > 0),
             cpu_share: p.moe_cache_cpu_share.or(def.moe_cache_cpu_share),
             tensor_override: def
@@ -1367,7 +1376,6 @@ mod tests {
         assert!(spec_argv(&d, Mode::Native, &p).contains("-ngl 999 --cpu-moe --moe-cache-mib 3072"));
         // A tuned layer split replaces the catalog's all-CPU placement.
         let tuned = LaunchParams {
-            cpu_moe: Some(false),
             n_cpu_moe: Some(12),
             moe_cache_mib: Some(1024),
             ..p
