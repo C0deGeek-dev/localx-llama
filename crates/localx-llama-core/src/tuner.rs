@@ -209,6 +209,12 @@ pub struct TunerEntry {
     /// llama.cpp build id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llamacpp_build: Option<String>,
+    /// Whether the entry was measured with a vision projector loaded. A
+    /// projector takes VRAM the text-only placement does not leave free, so a
+    /// vision launch replays only vision entries and a text launch only text
+    /// ones. Absent reads as text-only, the historical default.
+    #[serde(default)]
+    pub vision: bool,
 }
 
 impl TunerEntry {
@@ -358,6 +364,22 @@ mod tests {
             .map(|entry| entry.quant.as_str())
             .collect();
         assert_eq!(eligible, ["iq2m"]);
+    }
+
+    #[test]
+    fn vision_flag_round_trips_and_defaults_to_text_only() {
+        let store: TunerBestConfig = serde_json::from_str(FIXTURE).unwrap();
+        assert!(
+            !store.entries[0].vision,
+            "an entry without the field is text-only"
+        );
+
+        let mut entry = store.entries[0].clone();
+        entry.vision = true;
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["vision"], true);
+        let back: TunerEntry = serde_json::from_value(value).unwrap();
+        assert_eq!(back, entry);
     }
 
     #[test]
