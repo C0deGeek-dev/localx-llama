@@ -53,6 +53,21 @@ also says whether the build has `--lazy-mode`: such a build reads a per-layer
 embedding table larger than 4 GiB from disk on demand and keeps it mapped even
 without mmap, which a caller needs to know to size a model's private memory.
 
+MoE models can also keep every expert in system memory (`cpu_moe`) or the
+experts of the first layers (`n_cpu_moe`), optionally behind a VRAM expert
+cache (`moe_cache_mib`, with `moe_cache_cpu_share` for the share of cache
+misses the CPU computes). Any of these is an explicit placement, so `auto_fit`
+no longer applies. The help text says which cache flags a build has
+(`MoeCacheSupport`): some forks have the cache without the CPU share, and a
+build without a flag never receives it. Settings that do not describe one
+placement (both `cpu_moe` and `n_cpu_moe`, a cache with no experts in system
+memory, a share without a cache) are a typed error.
+
+Speculative decoding runs one engine per launch. A resolved draft model or MTP
+head runs with the given `draft-*` spec type (`draft-simple` when none is
+set). An MTP type with no draft depth drafts 1 token, and a depth of `0` turns
+drafting from a model or head off.
+
 llama.cpp ships its own memory fitter, `llama-fit-params`: given a model and
 a launch shape it prints, in seconds and without loading tensor data, how many
 layers and which MoE expert tensors fit in free VRAM. `fit` (core) builds its

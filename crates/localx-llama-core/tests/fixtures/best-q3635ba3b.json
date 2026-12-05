@@ -34,7 +34,7 @@
         "KvV": "q8_0"
       },
       "measured_at": "2026-05-06T00:00:00.0000000+02:00",
-      "tuner_version": 5,
+      "tuner_version": 6,
       "trial_count": 3,
       "gpu_names": [
         "NVIDIA GeForce RTX 4090"

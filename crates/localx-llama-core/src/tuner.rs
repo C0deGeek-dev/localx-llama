@@ -18,7 +18,7 @@ pub const TUNER_SCHEMA: u32 = 1;
 /// This is deliberately independent of [`TUNER_SCHEMA`]: old store documents
 /// stay readable, while entries measured under a superseded methodology are
 /// ineligible for launch replay.
-pub const CURRENT_TUNER_VERSION: i64 = 5;
+pub const CURRENT_TUNER_VERSION: i64 = 6;
 
 /// Prompt-length band a tuned entry was measured at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +61,15 @@ pub struct Overrides {
     /// MoE layers on CPU.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n_cpu_moe: Option<i64>,
+    /// Every MoE expert in system memory (`--cpu-moe`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_moe: Option<bool>,
+    /// Expert-cache size in MiB (`--moe-cache-mib`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_cache_mib: Option<u32>,
+    /// CPU share of expert-cache misses (`--moe-cache-cpu-share`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_cache_cpu_share: Option<f64>,
     /// `--ubatch-size`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ubatch_size: Option<i64>,
@@ -121,6 +130,12 @@ impl Overrides {
             kv_v: self.kv_v.clone(),
             n_gpu_layers: self.n_gpu_layers,
             n_cpu_moe: self.n_cpu_moe,
+            cpu_moe: self.cpu_moe,
+            moe_cache_mib: self.moe_cache_mib,
+            moe_cache_cpu_share: self.moe_cache_cpu_share,
+            // Like the load flags, which cache flags the build accepts is the
+            // launcher's to fill in from the build's own help.
+            moe_cache_support: crate::capabilities::MoeCacheSupport::default(),
             mlock: self.mlock,
             no_mmap: self.no_mmap,
             // The target build's spelling is the launcher's to fill in: a stored
@@ -215,6 +230,15 @@ pub struct TunerEntry {
     /// ones. Absent reads as text-only, the historical default.
     #[serde(default)]
     pub vision: bool,
+    /// Device memory in use while the winner ran, MiB, when measured. A launch
+    /// compares it with the memory free then, so a placement that no longer
+    /// fits (another program holds VRAM) is reported before it spills.
+    #[serde(
+        rename = "vramUsedMiB",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub vram_used_mib: Option<i64>,
 }
 
 impl TunerEntry {
@@ -302,6 +326,52 @@ mod tests {
         let old: Overrides = serde_json::from_str(r#"{"NCpuMoe":44}"#).unwrap();
         assert_eq!(old.to_launch_params().no_op_offload, None);
         assert!(!serde_json::to_string(&old).unwrap().contains("NoOpOffload"));
+    }
+
+    #[test]
+    fn expert_cache_keys_survive_the_stored_profile_and_reach_the_launch() {
+        let o: Overrides = serde_json::from_str(
+            r#"{"CpuMoe":true,"MoeCacheMib":6144,"MoeCacheCpuShare":0.5,"SpecDraftNMax":0}"#,
+        )
+        .unwrap();
+        let json = serde_json::to_string(&o).unwrap();
+        for key in [
+            "\"CpuMoe\":true",
+            "\"MoeCacheMib\":6144",
+            "\"MoeCacheCpuShare\":0.5",
+            "\"SpecDraftNMax\":0",
+        ] {
+            assert!(json.contains(key), "{json}");
+        }
+        let lp = o.to_launch_params();
+        assert_eq!(lp.cpu_moe, Some(true));
+        assert_eq!(lp.moe_cache_mib, Some(6144));
+        assert_eq!(lp.moe_cache_cpu_share, Some(0.5));
+        assert_eq!(lp.spec_draft_n_max, Some(0));
+        // The build's cache flags are the launcher's to fill in.
+        assert_eq!(lp.moe_cache_support, crate::MoeCacheSupport::None);
+        // Absent stays absent, so an older profile replays unchanged.
+        let old: Overrides = serde_json::from_str(r#"{"NCpuMoe":44}"#).unwrap();
+        let old_json = serde_json::to_string(&old).unwrap();
+        assert!(
+            !old_json.contains("MoeCache") && !old_json.contains("\"CpuMoe\""),
+            "{old_json}"
+        );
+    }
+
+    #[test]
+    fn vram_in_use_is_recorded_only_when_measured() {
+        let store: TunerBestConfig = serde_json::from_str(FIXTURE).unwrap();
+        let mut entry = store.entries[0].clone();
+        assert_eq!(entry.vram_used_mib, None);
+        assert!(!serde_json::to_string(&entry)
+            .unwrap()
+            .contains("vramUsedMiB"));
+        entry.vram_used_mib = Some(21_504);
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(json.contains("\"vramUsedMiB\":21504"), "{json}");
+        let back: TunerEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.vram_used_mib, Some(21_504));
     }
 
     #[test]

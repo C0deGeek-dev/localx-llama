@@ -140,6 +140,16 @@ pub struct ModelDef {
     /// MoE expert layers to keep on CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n_cpu_moe: Option<i64>,
+    /// Keep every MoE expert in system memory (`--cpu-moe`); excludes `n_cpu_moe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_moe: Option<bool>,
+    /// VRAM cache for the experts held in system memory, in MiB (`--moe-cache-mib`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cache_mib: Option<u32>,
+    /// Share (0 to 1) of expert-cache misses the CPU computes instead of
+    /// uploading (`--moe-cache-cpu-share`); needs `moe_cache_mib`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cache_cpu_share: Option<f64>,
     /// Lock model in RAM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mlock: Option<bool>,
@@ -158,6 +168,10 @@ pub struct ModelDef {
     /// Speculative-decoding spec-type (mainline canonical, e.g. `draft-mtp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_type: Option<String>,
+    /// Draft depth (`--spec-draft-n-max`) for a draft model or MTP head; `0`
+    /// turns model drafting off. An MTP spec-type without it drafts 1 token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_draft_n_max: Option<i64>,
     /// Extra raw llama-server args appended after everything else.
     #[serde(default)]
     pub extra_args: Vec<String>,
@@ -296,6 +310,16 @@ pub fn validate_model_def(name: &str, def: &ModelDef) -> Result<(), CoreError> {
         }
     }
 
+    let moe = crate::args::MoePlacement::resolve(def, &crate::args::LaunchParams::default());
+    if let Err(CoreError::MoePlacement(problem)) = moe.check() {
+        errors.push(format!("{name}: {problem}"));
+    }
+    if let Some(n) = def.spec_draft_n_max.filter(|n| *n < 0) {
+        errors.push(format!(
+            "{name}.SpecDraftNMax must be 0 (off) or a positive draft depth, got {n}"
+        ));
+    }
+
     if errors.is_empty() {
         Ok(())
     } else {
@@ -317,6 +341,42 @@ mod tests {
             d.contexts.insert((*k).to_string(), *v);
         }
         d
+    }
+
+    #[test]
+    fn validation_reports_an_inconsistent_expert_placement_and_a_negative_depth() {
+        let mut d = def_with_contexts(&[("", 65536)]);
+        d.cpu_moe = Some(true);
+        d.n_cpu_moe = Some(8);
+        d.spec_draft_n_max = Some(-1);
+        let CoreError::Validation(msg) = validate_model_def("m", &d).unwrap_err() else {
+            panic!("expected Validation");
+        };
+        assert!(msg.contains("m: CpuMoe keeps every expert"), "{msg}");
+        assert!(msg.contains("m.SpecDraftNMax must be 0"), "{msg}");
+        // A coherent all-CPU placement with a cache is valid.
+        d.n_cpu_moe = None;
+        d.moe_cache_mib = Some(4096);
+        d.moe_cache_cpu_share = Some(0.0);
+        d.spec_draft_n_max = Some(1);
+        assert!(validate_model_def("m", &d).is_ok());
+    }
+
+    #[test]
+    fn expert_cache_catalog_fields_use_pascal_case_and_stay_absent_when_unset() {
+        let d: ModelDef = serde_json::from_str(
+            r#"{"Repo":"o/m","CpuMoe":true,"MoeCacheMib":2048,"MoeCacheCpuShare":0.25,"SpecDraftNMax":2}"#,
+        )
+        .unwrap();
+        assert_eq!(d.cpu_moe, Some(true));
+        assert_eq!(d.moe_cache_mib, Some(2048));
+        assert_eq!(d.moe_cache_cpu_share, Some(0.25));
+        assert_eq!(d.spec_draft_n_max, Some(2));
+        let plain = serde_json::to_string(&ModelDef::default()).unwrap();
+        assert!(
+            !plain.contains("Moe") && !plain.contains("SpecDraftNMax"),
+            "{plain}"
+        );
     }
 
     #[test]

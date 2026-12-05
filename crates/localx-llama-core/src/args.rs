@@ -7,7 +7,7 @@
 //! `ub <= b` is a hard llama-server invariant deliberately NOT enforced here —
 //! that is the tuner's responsibility.
 
-use crate::capabilities::LoadFlags;
+use crate::capabilities::{LoadFlags, MoeCacheSupport};
 use crate::error::CoreError;
 use crate::model::{context_value, Mode, ModelDef};
 
@@ -292,6 +292,15 @@ pub struct LaunchParams {
     pub n_gpu_layers: Option<i64>,
     /// MoE layers to keep on CPU.
     pub n_cpu_moe: Option<i64>,
+    /// Keep every MoE expert in system memory (`--cpu-moe`).
+    pub cpu_moe: Option<bool>,
+    /// VRAM cache for the experts held in system memory, MiB (`--moe-cache-mib`).
+    pub moe_cache_mib: Option<u32>,
+    /// Share of expert-cache misses the CPU computes (`--moe-cache-cpu-share`).
+    pub moe_cache_cpu_share: Option<f64>,
+    /// Which expert-cache flags the target build accepts (from its own
+    /// `--help`). Cache settings the build lacks are left out of the argv.
+    pub moe_cache_support: MoeCacheSupport,
     /// Lock in RAM.
     pub mlock: Option<bool>,
     /// Disable mmap.
@@ -339,7 +348,8 @@ pub struct LaunchParams {
     pub draft_module_path: Option<String>,
     /// Spec-type override.
     pub spec_type: Option<String>,
-    /// Max draft tokens for speculative decoding.
+    /// Max draft tokens for speculative decoding; `Some(0)` turns drafting
+    /// from a draft model or MTP head off.
     pub spec_draft_n_max: Option<i64>,
     /// Extra raw args appended last (after the def's own extra args).
     pub extra_args: Vec<String>,
@@ -365,6 +375,191 @@ const PLACEMENT_ARGS: &[&str] = &[
     "--cpu-moe",
     "-cmoe",
 ];
+
+/// One MoE expert placement as a launch resolves it: a layer split
+/// (`n_cpu_moe`) or every expert in system memory (`cpu_moe`), optionally
+/// behind a VRAM expert cache.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MoePlacement {
+    /// Expert layers held in system memory (`--n-cpu-moe`); `0` = none.
+    pub n_cpu_moe: i64,
+    /// Every expert held in system memory (`--cpu-moe`).
+    pub cpu_moe: bool,
+    /// Expert-cache size in MiB, when set and positive.
+    pub cache_mib: Option<u32>,
+    /// CPU share of cache misses.
+    pub cpu_share: Option<f64>,
+    /// A raw tensor override (`-ot`) can also put experts in system memory.
+    pub tensor_override: bool,
+}
+
+impl MoePlacement {
+    /// Resolve the per-call values over the model definition's.
+    #[must_use]
+    pub fn resolve(def: &ModelDef, p: &LaunchParams) -> Self {
+        Self {
+            n_cpu_moe: p.n_cpu_moe.or(def.n_cpu_moe).unwrap_or(0).max(0),
+            cpu_moe: p.cpu_moe.or(def.cpu_moe).unwrap_or(false),
+            cache_mib: p.moe_cache_mib.or(def.moe_cache_mib).filter(|mib| *mib > 0),
+            cpu_share: p.moe_cache_cpu_share.or(def.moe_cache_cpu_share),
+            tensor_override: def
+                .extra_args
+                .iter()
+                .chain(&p.extra_args)
+                .any(|arg| matches!(arg.as_str(), "-ot" | "--override-tensor")),
+        }
+    }
+
+    /// Whether any expert sits in system memory by a typed setting.
+    #[must_use]
+    pub fn places_experts(&self) -> bool {
+        self.cpu_moe || self.n_cpu_moe > 0 || self.cache_mib.is_some()
+    }
+
+    /// Check that the settings describe one placement.
+    ///
+    /// # Errors
+    /// [`CoreError::MoePlacement`] naming the conflict.
+    pub fn check(&self) -> Result<(), CoreError> {
+        let problem = if self.cpu_moe && self.n_cpu_moe > 0 {
+            Some("CpuMoe keeps every expert in system memory, so NCpuMoe must not be set too")
+        } else if self.cpu_share.is_some() && self.cache_mib.is_none() {
+            Some("MoeCacheCpuShare needs MoeCacheMib")
+        } else if self.cpu_share.is_some_and(|s| !(0.0..=1.0).contains(&s)) {
+            Some("MoeCacheCpuShare must be between 0 and 1")
+        } else if self.cache_mib.is_some()
+            && !self.cpu_moe
+            && self.n_cpu_moe <= 0
+            && !self.tensor_override
+        {
+            Some("MoeCacheMib caches experts held in system memory; set CpuMoe or NCpuMoe")
+        } else {
+            None
+        };
+        problem.map_or(Ok(()), |p| Err(CoreError::MoePlacement(p.to_string())))
+    }
+
+    /// The expert-placement arguments, with cache flags only where the build
+    /// accepts them.
+    fn args(&self, support: MoeCacheSupport) -> Vec<String> {
+        let mut a = Vec::new();
+        if self.cpu_moe {
+            a.push("--cpu-moe".to_string());
+        } else if self.n_cpu_moe > 0 {
+            a.extend(["--n-cpu-moe".to_string(), self.n_cpu_moe.to_string()]);
+        }
+        if let Some(mib) = self.cache_mib {
+            if support != MoeCacheSupport::None {
+                a.extend(["--moe-cache-mib".to_string(), mib.to_string()]);
+            }
+            if let Some(share) = self.cpu_share {
+                if support == MoeCacheSupport::SizeAndCpuShare {
+                    a.extend(["--moe-cache-cpu-share".to_string(), share.to_string()]);
+                }
+            }
+        }
+        a
+    }
+}
+
+/// GPU-layer and MoE placement arguments: `-ngl` (or `--fit-target` when the
+/// server places an unplaced model) followed by the expert placement.
+fn placement_args(def: &ModelDef, p: &LaunchParams) -> Result<Vec<String>, CoreError> {
+    let moe = MoePlacement::resolve(def, p);
+    moe.check()?;
+    let explicit_ngl = p.n_gpu_layers.filter(|v| *v > 0).or(def.n_gpu_layers);
+    let hand_placed = def
+        .extra_args
+        .iter()
+        .chain(&p.extra_args)
+        .any(|arg| PLACEMENT_ARGS.contains(&arg.as_str()));
+    let mut a = Vec::new();
+    if p.auto_fit && explicit_ngl.is_none() && !moe.places_experts() && !hand_placed {
+        if let Some(margin) = p.fit_target_mib {
+            a.extend(["--fit-target".to_string(), margin.to_string()]);
+        }
+    } else {
+        a.extend(["-ngl".to_string(), explicit_ngl.unwrap_or(999).to_string()]);
+    }
+    a.extend(moe.args(p.moe_cache_support));
+    Ok(a)
+}
+
+/// Whether a spec-type drafts from a draft model or head (`draft-*`, or an
+/// MTP alias) and so can run with a resolved drafter.
+fn is_drafter_spec(spec: &str) -> bool {
+    let s = spec.trim().to_ascii_lowercase();
+    s.starts_with("draft-") || MTP_SPEC_TYPES.contains(&s.as_str())
+}
+
+/// Speculative-decoding arguments.
+///
+/// A resolved drafter runs with the spec-type given (any drafter type, MTP
+/// included) or `draft-simple`; an n-gram type conflicts with it. Without a
+/// drafter, a spec-type runs with its draft depth, and n-gram types run
+/// without one. An MTP type with no depth drafts 1 token; a depth of `0`
+/// turns drafting from a model or head off.
+fn speculation_args(
+    def: &ModelDef,
+    mode: Mode,
+    p: &LaunchParams,
+) -> Result<Vec<String>, CoreError> {
+    let spec = p
+        .spec_type
+        .as_deref()
+        .or(def.spec_type.as_deref())
+        .filter(|s| !s.trim().is_empty());
+    let draft_path = p
+        .draft_module_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty());
+    let requested = p.spec_draft_n_max.or(def.spec_draft_n_max);
+    let is_mtp = spec.is_some_and(|s| MTP_SPEC_TYPES.contains(&s.to_ascii_lowercase().as_str()));
+    let drafting_off = requested == Some(0);
+    let depth = requested
+        .filter(|n| *n > 0)
+        .or(if is_mtp { Some(1) } else { None });
+    let mut a = Vec::new();
+    if let Some(path) = draft_path {
+        let ty = match spec {
+            None => "draft-simple".to_string(),
+            Some(s) if is_drafter_spec(s) => s.to_ascii_lowercase(),
+            Some(s) => {
+                return Err(CoreError::SpecTypeConflictsWithDraft {
+                    spec: s.to_ascii_lowercase(),
+                })
+            }
+        };
+        if drafting_off {
+            return Ok(a);
+        }
+        validate_spec_type(&ty, mode)?;
+        a.extend([
+            "--spec-type".to_string(),
+            ty,
+            "--spec-draft-model".to_string(),
+            path.to_string(),
+        ]);
+        if let Some(n) = depth {
+            a.extend(["--spec-draft-n-max".to_string(), n.to_string()]);
+        }
+    } else if let Some(spec) = spec {
+        if is_ngram_spec(spec) {
+            // N-gram speculation drafts from the context itself and sizes its
+            // drafts with its own `--spec-ngram-*` defaults: no draft length.
+            a.extend(["--spec-type".to_string(), spec.to_string()]);
+        } else if let (false, Some(n)) = (drafting_off, depth) {
+            validate_spec_type(spec, mode)?;
+            a.extend([
+                "--spec-type".to_string(),
+                spec.to_string(),
+                "--spec-draft-n-max".to_string(),
+                n.to_string(),
+            ]);
+        }
+    }
+    Ok(a)
+}
 
 /// The model-loading flags for a launch, spelled the way the target build
 /// understands them.
@@ -428,26 +623,8 @@ pub fn build_llama_server_args(
     }
 
     // GPU layers: per-call (>0) -> per-model -> 999, unless llama.cpp is
-    // left to place an unplaced model itself.
-    let explicit_ngl = p.n_gpu_layers.filter(|v| *v > 0).or(def.n_gpu_layers);
-    let n_cpu_moe = p.n_cpu_moe.or(def.n_cpu_moe).unwrap_or(0);
-    let overrides_tensors = def
-        .extra_args
-        .iter()
-        .chain(&p.extra_args)
-        .any(|arg| PLACEMENT_ARGS.contains(&arg.as_str()));
-    if p.auto_fit && explicit_ngl.is_none() && n_cpu_moe <= 0 && !overrides_tensors {
-        if let Some(margin) = p.fit_target_mib {
-            push2("--fit-target", margin.to_string(), &mut a);
-        }
-    } else {
-        push2("-ngl", explicit_ngl.unwrap_or(999).to_string(), &mut a);
-    }
-
-    // MoE CPU offload.
-    if n_cpu_moe > 0 {
-        push2("--n-cpu-moe", n_cpu_moe.to_string(), &mut a);
-    }
+    // left to place an unplaced model itself; then the MoE expert placement.
+    a.extend(placement_args(def, p)?);
 
     a.extend(load_args(
         p.mlock.or(def.mlock).unwrap_or(false),
@@ -542,39 +719,7 @@ pub fn build_llama_server_args(
         a.extend(strict_sampler_args());
     }
 
-    // Speculative decoding. A resolved draft model runs as `draft-simple`;
-    // any explicit spec-type other than that conflicts with it (one
-    // speculation engine per launch). Without a drafter, the MTP/spec path
-    // is unchanged (both fields required).
-    let spec = p.spec_type.as_deref().or(def.spec_type.as_deref());
-    let draft_path = p
-        .draft_module_path
-        .as_deref()
-        .filter(|path| !path.trim().is_empty());
-    if let Some(path) = draft_path {
-        if let Some(spec) = spec.filter(|s| !s.trim().is_empty()) {
-            if !spec.eq_ignore_ascii_case("draft-simple") {
-                return Err(CoreError::SpecTypeConflictsWithDraft {
-                    spec: spec.to_ascii_lowercase(),
-                });
-            }
-        }
-        push2("--spec-type", "draft-simple".to_string(), &mut a);
-        push2("--spec-draft-model", path.to_string(), &mut a);
-        if let Some(n) = p.spec_draft_n_max.filter(|n| *n > 0) {
-            push2("--spec-draft-n-max", n.to_string(), &mut a);
-        }
-    } else if let Some(spec) = spec.filter(|s| !s.trim().is_empty()) {
-        if let Some(n) = p.spec_draft_n_max.filter(|n| *n > 0) {
-            validate_spec_type(spec, mode)?;
-            push2("--spec-type", spec.to_string(), &mut a);
-            push2("--spec-draft-n-max", n.to_string(), &mut a);
-        } else if is_ngram_spec(spec) {
-            // N-gram speculation drafts from the context itself and sizes its
-            // drafts with its own `--spec-ngram-*` defaults: no draft length.
-            push2("--spec-type", spec.to_string(), &mut a);
-        }
-    }
+    a.extend(speculation_args(def, mode, p)?);
 
     // Extra args: per-model first, then per-call (call wins, last on the line).
     a.extend(def.extra_args.iter().cloned());
@@ -764,12 +909,25 @@ mod tests {
             .join(" ");
         assert!(j.contains("--spec-type ngram-mod"), "{j}");
         assert!(!j.contains("--spec-draft-n-max"), "{j}");
-        // A draft-model type still needs its length, exactly as before.
+        // An MTP type without a depth drafts one token (depth >= 2 is not safe
+        // on every build).
         let mtp = LaunchParams {
             spec_type: Some("draft-mtp".into()),
             ..Default::default()
         };
         let j = build_llama_server_args(&d, "", Mode::Native, "m.gguf", 8080, &mtp)
+            .unwrap()
+            .join(" ");
+        assert!(
+            j.contains("--spec-type draft-mtp --spec-draft-n-max 1"),
+            "{j}"
+        );
+        // Another model-drafted type still needs its length, exactly as before.
+        let eagle = LaunchParams {
+            spec_type: Some("draft-eagle3".into()),
+            ..Default::default()
+        };
+        let j = build_llama_server_args(&d, "", Mode::Native, "m.gguf", 8080, &eagle)
             .unwrap()
             .join(" ");
         assert!(!j.contains("--spec-type"), "{j}");
@@ -1031,17 +1189,231 @@ mod tests {
     #[test]
     fn draft_module_refuses_a_conflicting_spec_type() {
         let mut d = base_def();
-        d.spec_type = Some("draft-mtp".into());
+        d.spec_type = Some("ngram-mod".into());
         let p = LaunchParams {
             draft_module_path: Some("drafter.gguf".into()),
             spec_draft_n_max: Some(4),
             ..Default::default()
         };
-        // One speculation engine per launch: an MTP spec-type (from the model
-        // def or the call) cannot combine with a drafter.
+        // One speculation engine per launch: an n-gram spec-type (from the
+        // model def or the call) cannot combine with a drafter.
         assert!(matches!(
             build_llama_server_args(&d, "", Mode::Native, "m.gguf", 8080, &p).unwrap_err(),
             CoreError::SpecTypeConflictsWithDraft { .. }
         ));
+    }
+
+    fn spec_argv(d: &ModelDef, mode: Mode, p: &LaunchParams) -> String {
+        build_llama_server_args(d, "", mode, "m.gguf", 8080, p)
+            .unwrap()
+            .join(" ")
+    }
+
+    #[test]
+    fn a_separate_mtp_head_runs_as_draft_mtp_at_depth_one_unless_set() {
+        let mut d = base_def();
+        d.spec_type = Some("draft-mtp".into());
+        let head = LaunchParams {
+            draft_module_path: Some("mtp-head.gguf".into()),
+            ..Default::default()
+        };
+        assert!(spec_argv(&d, Mode::Native, &head).ends_with(
+            "--spec-type draft-mtp --spec-draft-model mtp-head.gguf --spec-draft-n-max 1"
+        ));
+        d.spec_draft_n_max = Some(2);
+        assert!(spec_argv(&d, Mode::Native, &head).ends_with("--spec-draft-n-max 2"));
+        // The call's depth wins over the catalog's.
+        let deeper = LaunchParams {
+            spec_draft_n_max: Some(3),
+            ..head.clone()
+        };
+        assert!(spec_argv(&d, Mode::Native, &deeper).ends_with("--spec-draft-n-max 3"));
+        // The turboquant fork has no MTP path, drafter or not.
+        assert!(matches!(
+            build_llama_server_args(&d, "", Mode::Turboquant, "m.gguf", 8080, &head).unwrap_err(),
+            CoreError::SpecTypeUnsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn a_drafter_carries_any_drafter_spec_type_and_defaults_to_draft_simple() {
+        let d = base_def();
+        let plain = LaunchParams {
+            draft_module_path: Some("drafter.gguf".into()),
+            ..Default::default()
+        };
+        assert!(spec_argv(&d, Mode::Native, &plain)
+            .ends_with("--spec-type draft-simple --spec-draft-model drafter.gguf"));
+        let dspark = LaunchParams {
+            spec_type: Some("draft-dspark".into()),
+            spec_draft_n_max: Some(3),
+            ..plain.clone()
+        };
+        assert!(spec_argv(&d, Mode::Native, &dspark).ends_with(
+            "--spec-type draft-dspark --spec-draft-model drafter.gguf --spec-draft-n-max 3"
+        ));
+    }
+
+    #[test]
+    fn a_draft_depth_of_zero_turns_model_drafting_off() {
+        let mut d = base_def();
+        d.spec_type = Some("draft-mtp".into());
+        let off = LaunchParams {
+            spec_draft_n_max: Some(0),
+            ..Default::default()
+        };
+        assert!(!spec_argv(&d, Mode::Native, &off).contains("--spec-"));
+        let head_off = LaunchParams {
+            draft_module_path: Some("mtp-head.gguf".into()),
+            ..off.clone()
+        };
+        assert!(!spec_argv(&d, Mode::Native, &head_off).contains("--spec-"));
+        // N-gram speculation has no draft depth, so 0 leaves it on.
+        d.spec_type = Some("ngram-mod".into());
+        assert!(spec_argv(&d, Mode::Native, &off).ends_with("--spec-type ngram-mod"));
+    }
+
+    fn moe_def() -> ModelDef {
+        let mut d = base_def();
+        d.parser = Some("none".into());
+        d
+    }
+
+    #[test]
+    fn every_expert_placement_shape_has_byte_exact_argv_on_a_fit_build() {
+        let d = moe_def();
+        let fit_build = LaunchParams {
+            auto_fit: true,
+            fit_target_mib: Some(1024),
+            moe_cache_support: MoeCacheSupport::SizeAndCpuShare,
+            ..Default::default()
+        };
+        let head = |p: &LaunchParams| {
+            let args = build_llama_server_args(&d, "", Mode::Native, "m.gguf", 8080, p).unwrap();
+            let start = args.iter().position(|a| a == "8080").unwrap() + 1;
+            let end = args.iter().position(|a| a == "--cache-type-k").unwrap();
+            args[start..end].join(" ")
+        };
+        let cases: [(LaunchParams, &str); 5] = [
+            (fit_build.clone(), "--fit-target 1024"),
+            (
+                LaunchParams {
+                    n_cpu_moe: Some(20),
+                    ..fit_build.clone()
+                },
+                "-ngl 999 --n-cpu-moe 20",
+            ),
+            (
+                LaunchParams {
+                    cpu_moe: Some(true),
+                    ..fit_build.clone()
+                },
+                "-ngl 999 --cpu-moe",
+            ),
+            (
+                LaunchParams {
+                    cpu_moe: Some(true),
+                    moe_cache_mib: Some(6144),
+                    moe_cache_cpu_share: Some(0.5),
+                    ..fit_build.clone()
+                },
+                "-ngl 999 --cpu-moe --moe-cache-mib 6144 --moe-cache-cpu-share 0.5",
+            ),
+            (
+                LaunchParams {
+                    n_cpu_moe: Some(30),
+                    moe_cache_mib: Some(2048),
+                    no_mmap: Some(true),
+                    load_flags: LoadFlags::LoadMode,
+                    ..fit_build.clone()
+                },
+                "-ngl 999 --n-cpu-moe 30 --moe-cache-mib 2048 --load-mode none",
+            ),
+        ];
+        for (params, expected) in cases {
+            assert_eq!(head(&params), expected);
+        }
+    }
+
+    #[test]
+    fn a_build_without_the_cache_flags_never_receives_them() {
+        let d = moe_def();
+        let cached = |support| LaunchParams {
+            cpu_moe: Some(true),
+            moe_cache_mib: Some(4096),
+            moe_cache_cpu_share: Some(0.25),
+            moe_cache_support: support,
+            ..Default::default()
+        };
+        let none = spec_argv(&d, Mode::Turboquant, &cached(MoeCacheSupport::None));
+        assert!(
+            none.contains("--cpu-moe") && !none.contains("--moe-cache"),
+            "{none}"
+        );
+        let size = spec_argv(&d, Mode::PrismMl, &cached(MoeCacheSupport::Size));
+        assert!(size.contains("--moe-cache-mib 4096"), "{size}");
+        assert!(!size.contains("--moe-cache-cpu-share"), "{size}");
+    }
+
+    #[test]
+    fn the_catalog_placement_applies_and_the_call_overrides_it() {
+        let mut d = moe_def();
+        d.cpu_moe = Some(true);
+        d.moe_cache_mib = Some(3072);
+        let p = LaunchParams {
+            moe_cache_support: MoeCacheSupport::SizeAndCpuShare,
+            ..Default::default()
+        };
+        assert!(spec_argv(&d, Mode::Native, &p).contains("-ngl 999 --cpu-moe --moe-cache-mib 3072"));
+        // A tuned layer split replaces the catalog's all-CPU placement.
+        let tuned = LaunchParams {
+            cpu_moe: Some(false),
+            n_cpu_moe: Some(12),
+            moe_cache_mib: Some(1024),
+            ..p
+        };
+        assert!(spec_argv(&d, Mode::Native, &tuned).contains("--n-cpu-moe 12 --moe-cache-mib 1024"));
+    }
+
+    #[test]
+    fn conflicting_expert_settings_are_a_typed_error() {
+        let d = moe_def();
+        for bad in [
+            LaunchParams {
+                cpu_moe: Some(true),
+                n_cpu_moe: Some(4),
+                ..Default::default()
+            },
+            LaunchParams {
+                moe_cache_mib: Some(1024),
+                ..Default::default()
+            },
+            LaunchParams {
+                cpu_moe: Some(true),
+                moe_cache_cpu_share: Some(0.5),
+                ..Default::default()
+            },
+            LaunchParams {
+                cpu_moe: Some(true),
+                moe_cache_mib: Some(1024),
+                moe_cache_cpu_share: Some(1.5),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                matches!(
+                    build_llama_server_args(&d, "", Mode::Native, "m.gguf", 8080, &bad),
+                    Err(CoreError::MoePlacement(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        // A raw tensor override can hold experts in system memory too.
+        let ot = LaunchParams {
+            moe_cache_mib: Some(1024),
+            extra_args: vec!["-ot".into(), "exps=CPU".into()],
+            ..Default::default()
+        };
+        assert!(build_llama_server_args(&d, "", Mode::Native, "m.gguf", 8080, &ot).is_ok());
     }
 }

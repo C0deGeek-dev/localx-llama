@@ -25,7 +25,7 @@ pub mod quant;
 pub mod tuner;
 pub mod vram;
 
-pub use capabilities::{LoadFlags, ServerCapabilities};
+pub use capabilities::{LoadFlags, MoeCacheSupport, ServerCapabilities};
 pub use error::CoreError;
 pub use launcher::{
     assert_compatible, BackendSession, KvTypes, Launcher, LauncherError, LauncherVersion,

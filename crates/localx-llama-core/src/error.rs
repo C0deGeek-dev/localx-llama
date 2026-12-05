@@ -27,8 +27,12 @@ pub enum CoreError {
 
     /// A draft model configured together with an explicit non-draft-simple
     /// spec-type — one speculation engine per launch.
-    #[error("Spec-type '{spec}' conflicts with the configured draft model. A drafter runs as 'draft-simple'; drop the spec-type override or remove the draft module.")]
+    #[error("Spec-type '{spec}' conflicts with the configured draft model. A drafter runs as a draft-* spec-type ('draft-simple' when none is set); drop the spec-type override or remove the draft module.")]
     SpecTypeConflictsWithDraft { spec: String },
+
+    /// MoE placement settings that do not describe one placement.
+    #[error("MoE placement is inconsistent: {0}")]
+    MoePlacement(String),
 
     /// A parser name with no known sampler/template mapping.
     #[error("Unknown parser: {0}")]

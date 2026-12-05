@@ -22,6 +22,12 @@ pub struct ServerCapabilities {
     /// 4 GiB, and keeps it memory-mapped even when the model is loaded
     /// without mmap, so that table never becomes private memory.
     pub lazy_mode: bool,
+    /// `--moe-cache-mib` exists: a VRAM cache for the MoE experts kept in
+    /// system memory.
+    pub moe_cache: bool,
+    /// `--moe-cache-cpu-share` exists: the share of cache misses the CPU
+    /// computes instead of uploading. Some builds have the cache without it.
+    pub moe_cache_cpu_share: bool,
 }
 
 impl ServerCapabilities {
@@ -36,6 +42,18 @@ impl ServerCapabilities {
             load_mode: lists_option(help, "--load-mode"),
             fit: lists_option(help, "--fit"),
             lazy_mode: lists_option(help, "--lazy-mode"),
+            moe_cache: lists_option(help, "--moe-cache-mib"),
+            moe_cache_cpu_share: lists_option(help, "--moe-cache-cpu-share"),
+        }
+    }
+
+    /// Which expert-cache flags this build accepts.
+    #[must_use]
+    pub fn moe_cache_support(&self) -> MoeCacheSupport {
+        match (self.moe_cache, self.moe_cache_cpu_share) {
+            (false, _) => MoeCacheSupport::None,
+            (true, false) => MoeCacheSupport::Size,
+            (true, true) => MoeCacheSupport::SizeAndCpuShare,
         }
     }
 
@@ -58,6 +76,22 @@ pub enum LoadFlags {
     Legacy,
     /// `--load-mode <none|mmap|mlock|mmap+mlock>`.
     LoadMode,
+}
+
+/// The expert-cache flags a build accepts.
+///
+/// The default is no cache, the safe reading for an unknown build: the argv
+/// builder then leaves the cache flags out instead of passing ones the server
+/// would reject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MoeCacheSupport {
+    /// Neither `--moe-cache-mib` nor `--moe-cache-cpu-share`.
+    #[default]
+    None,
+    /// `--moe-cache-mib` only.
+    Size,
+    /// `--moe-cache-mib` and `--moe-cache-cpu-share`.
+    SizeAndCpuShare,
 }
 
 /// Whether `option` introduces an entry anywhere in `help`.
@@ -89,6 +123,9 @@ mod tests {
                                         - mlock: force system to keep model in RAM rather than swapping or
                                         compressing
 -lzm,  --lazy-mode MODE                 on-demand reading of certain tensors, for example per-layer embeddings
+-cmoe, --cpu-moe                        keep all Mixture of Experts (MoE) weights in the CPU
+--moe-cache-mib N                       GPU cache size in MiB for the MoE experts kept in the CPU. with
+--moe-cache-cpu-share F                 share of the MoE cache misses that the CPU computes from the host
 ";
 
     /// Excerpt of the turboquant fork's help (tqp-v0.3.1): legacy flags only.
@@ -106,6 +143,7 @@ mod tests {
                                         RAM rather than swapping or compressing
 --mmap, --no-mmap                       DEPRECATED in favor of `--load-mode`: whether to memory-map model. (if
 -lm,   --load-mode MODE                 model loading mode (default: auto)
+--moe-cache-mib N                       GPU cache size in MiB for the MoE experts kept in the CPU. with
 ";
 
     #[test]
@@ -137,6 +175,26 @@ mod tests {
         assert!(ServerCapabilities::from_help(MAINLINE).lazy_mode);
         assert!(!ServerCapabilities::from_help(TURBOQUANT).lazy_mode);
         assert!(!ServerCapabilities::from_help(PRISM).lazy_mode);
+    }
+
+    #[test]
+    fn each_build_reports_its_own_expert_cache_flags() {
+        assert_eq!(
+            ServerCapabilities::from_help(MAINLINE).moe_cache_support(),
+            MoeCacheSupport::SizeAndCpuShare
+        );
+        assert_eq!(
+            ServerCapabilities::from_help(PRISM).moe_cache_support(),
+            MoeCacheSupport::Size
+        );
+        assert_eq!(
+            ServerCapabilities::from_help(TURBOQUANT).moe_cache_support(),
+            MoeCacheSupport::None
+        );
+        assert_eq!(
+            ServerCapabilities::default().moe_cache_support(),
+            MoeCacheSupport::None
+        );
     }
 
     #[test]
