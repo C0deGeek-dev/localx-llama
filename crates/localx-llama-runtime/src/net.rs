@@ -30,12 +30,32 @@ pub fn is_port_listening(port: u16) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    /// Whether `port` becomes bindable within two seconds. Other tests in this
+    /// binary bind ephemeral loopback ports in parallel, and one of them can be
+    /// handed the port a test just released and hold it for a moment; that
+    /// failed `a_dropped_listener_frees_its_port` on Linux and macOS CI. A
+    /// short wait tolerates the transient holder; a port that never frees still
+    /// fails.
+    fn frees_soon(port: u16) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if is_port_free(port) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn free_port_is_bindable() {
         let port = free_port().unwrap();
         // Just released by free_port -> bindable again.
-        assert!(is_port_free(port));
+        assert!(frees_soon(port));
     }
 
     #[test]
@@ -55,6 +75,6 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         assert!(!is_port_free(port));
         drop(listener);
-        assert!(is_port_free(port));
+        assert!(frees_soon(port));
     }
 }
