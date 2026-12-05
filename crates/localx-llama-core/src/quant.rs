@@ -467,10 +467,16 @@ pub fn format_display_name(repo: &str) -> String {
 /// Suggest a parser family from a repo id.
 pub fn suggest_parser(repo: &str) -> &'static str {
     static QWEN35: OnceLock<Option<Regex>> = OnceLock::new();
+    static QWEN4: OnceLock<Option<Regex>> = OnceLock::new();
     static THINK: OnceLock<Option<Regex>> = OnceLock::new();
     let name = repo.to_ascii_lowercase();
     if name.contains("coder") {
         return "qwen3coder";
+    }
+    // Qwen4 has one parser for both modes: the launch's thinking policy picks
+    // the sampler set, so no separate "-think" family is needed.
+    if cached_regex(&QWEN4, r"qwen-?4(?:[^0-9]|$)").is_some_and(|re| re.is_match(&name)) {
+        return "qwen4";
     }
     let is_qwen35 = cached_regex(&QWEN35, r"qwen3\.?[56]").is_some_and(|re| re.is_match(&name));
     if is_qwen35 {
@@ -815,5 +821,8 @@ mod tests {
         assert_eq!(suggest_parser("owner/Qwen3.6-32B"), "qwen36");
         assert_eq!(suggest_parser("owner/Qwen3.6-Thinking-32B"), "qwen36-think");
         assert_eq!(suggest_parser("owner/Llama-3-8B"), "none");
+        assert_eq!(suggest_parser("unsloth/Qwen4-35B-A3B-GGUF"), "qwen4");
+        assert_eq!(suggest_parser("owner/Qwen4-35B-A3B-Thinking-GGUF"), "qwen4");
+        assert_eq!(suggest_parser("owner/Qwen40-Fake"), "none");
     }
 }

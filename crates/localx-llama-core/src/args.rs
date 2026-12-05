@@ -91,7 +91,7 @@ pub fn chat_template_args(parser: &str, over: Option<&ChatTemplateOverride>) -> 
         }
         Some(ChatTemplateOverride::Inline(s)) => vec!["--chat-template".to_string(), s.clone()],
         None => match parser {
-            "qwen3coder" | "qwen36" | "qwen36-think" => vec!["--jinja".to_string()],
+            "qwen3coder" | "qwen36" | "qwen36-think" | "qwen4" => vec!["--jinja".to_string()],
             _ => Vec::new(),
         },
     }
@@ -132,7 +132,11 @@ pub fn constrained_decoding(_mode: Mode) -> &'static str {
 }
 
 /// Modelfile PARAMETER/RENDERER/PARSER lines for a parser family.
-fn parser_lines(parser: &str) -> Result<Vec<String>, CoreError> {
+///
+/// `thinking` is whether the launch keeps reasoning on. Most families have one
+/// sampler set; `qwen4` follows the model card's two sets, so one catalog entry
+/// serves both thinking and non-thinking launches.
+fn parser_lines(parser: &str, thinking: bool) -> Result<Vec<String>, CoreError> {
     let v: Vec<&str> = match parser {
         "none" => vec![],
         "qwen3coder" => vec![
@@ -166,6 +170,22 @@ fn parser_lines(parser: &str) -> Result<Vec<String>, CoreError> {
             "PARAMETER top_p 0.95",
             "PARAMETER stop \"<|im_end|>\"",
             "PARAMETER stop \"<|im_start|>\"",
+        ],
+        "qwen4" if thinking => vec![
+            "PARAMETER temperature 1.0",
+            "PARAMETER top_k 20",
+            "PARAMETER top_p 0.95",
+            "PARAMETER min_p 0",
+            "PARAMETER presence_penalty 0",
+            "PARAMETER repeat_penalty 1.0",
+        ],
+        "qwen4" => vec![
+            "PARAMETER temperature 0.7",
+            "PARAMETER top_k 20",
+            "PARAMETER top_p 0.8",
+            "PARAMETER min_p 0",
+            "PARAMETER presence_penalty 1.5",
+            "PARAMETER repeat_penalty 1.0",
         ],
         other => return Err(CoreError::UnknownParser(other.to_string())),
     };
@@ -243,6 +263,11 @@ where
         out.push(value);
     }
     out
+}
+
+/// Parser families whose sampler sets the strict overlay must not replace.
+fn parser_owns_samplers(parser: &str) -> bool {
+    parser == "qwen4"
 }
 
 /// The strict sampler overlay translated for llama-server.
@@ -506,8 +531,14 @@ pub fn build_llama_server_args(
     a.extend(reasoning_args(policy));
 
     // Parser sampler flags, then the strict overlay.
-    a.extend(ollama_parameter_args(parser_lines(parser)?));
-    if p.strict.or(def.strict).unwrap_or(false) {
+    a.extend(ollama_parameter_args(parser_lines(
+        parser,
+        policy == "keep",
+    )?));
+    // The strict overlay is a generic low-temperature sampler. A family whose
+    // samplers come from its model card (`qwen4`, per thinking mode) keeps
+    // them: overriding with temp 0.2 / repeat 1.15 would undo the parser.
+    if p.strict.or(def.strict).unwrap_or(false) && !parser_owns_samplers(parser) {
         a.extend(strict_sampler_args());
     }
 
@@ -832,6 +863,91 @@ mod tests {
         let args = build_llama_server_args(&d, "", Mode::Native, "m.gguf", 8080, &p).unwrap();
         let j = args.join(" ");
         assert!(j.contains("--spec-type draft-mtp --spec-draft-n-max 4"));
+    }
+
+    /// `qwen4` carries the model card's two sampler sets and picks one by the
+    /// launch's thinking policy, so one catalog entry serves both modes.
+    #[test]
+    fn qwen4_samplers_follow_the_thinking_policy() {
+        let mut d = base_def();
+        d.parser = Some("qwen4".into());
+        let off = build_llama_server_args(
+            &d,
+            "",
+            Mode::Native,
+            "m.gguf",
+            8080,
+            &LaunchParams::default(),
+        )
+        .unwrap()
+        .join(" ");
+        assert!(off.contains("--jinja"), "{off}");
+        assert!(off.contains("--reasoning off"), "{off}");
+        assert!(
+            off.contains("--temp 0.7 --top-k 20 --top-p 0.8 --min-p 0 --presence-penalty 1.5 --repeat-penalty 1.0"),
+            "{off}"
+        );
+
+        let keep = LaunchParams {
+            thinking_policy: Some("keep".into()),
+            ..Default::default()
+        };
+        let on = build_llama_server_args(&d, "", Mode::Native, "m.gguf", 8080, &keep)
+            .unwrap()
+            .join(" ");
+        assert!(on.contains("--reasoning on"), "{on}");
+        assert!(
+            on.contains("--temp 1.0 --top-k 20 --top-p 0.95 --min-p 0 --presence-penalty 0 --repeat-penalty 1.0"),
+            "{on}"
+        );
+
+        // A catalog-level keep policy selects the thinking set too.
+        d.thinking_policy = Some("keep".into());
+        let catalog_keep = build_llama_server_args(
+            &d,
+            "",
+            Mode::Native,
+            "m.gguf",
+            8080,
+            &LaunchParams::default(),
+        )
+        .unwrap()
+        .join(" ");
+        assert!(catalog_keep.contains("--temp 1.0"), "{catalog_keep}");
+    }
+
+    /// Strict on (catalog or per launch) leaves qwen4's model-card samplers in
+    /// place in both modes; other families still get the overlay.
+    #[test]
+    fn strict_does_not_override_qwen4_samplers() {
+        let mut d = base_def();
+        d.parser = Some("qwen4".into());
+        d.strict = Some(true);
+        for policy in [None, Some("keep".to_string())] {
+            let p = LaunchParams {
+                thinking_policy: policy.clone(),
+                strict: Some(true),
+                ..Default::default()
+            };
+            let j = build_llama_server_args(&d, "", Mode::Native, "m.gguf", 8080, &p)
+                .unwrap()
+                .join(" ");
+            assert!(!j.contains("--temp 0.2"), "{policy:?}: {j}");
+            assert!(!j.contains("--repeat-penalty 1.15"), "{policy:?}: {j}");
+            assert!(j.contains("--repeat-penalty 1.0"), "{policy:?}: {j}");
+        }
+        d.parser = Some("qwen36".into());
+        let j = build_llama_server_args(
+            &d,
+            "",
+            Mode::Native,
+            "m.gguf",
+            8080,
+            &LaunchParams::default(),
+        )
+        .unwrap()
+        .join(" ");
+        assert!(j.contains("--temp 0.2"), "{j}");
     }
 
     #[test]

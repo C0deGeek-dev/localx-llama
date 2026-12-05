@@ -175,7 +175,7 @@ pub struct ModelDef {
 }
 
 /// The parser families the launcher knows how to map to samplers/templates.
-pub const KNOWN_PARSERS: &[&str] = &["none", "qwen3coder", "qwen36", "qwen36-think"];
+pub const KNOWN_PARSERS: &[&str] = &["none", "qwen3coder", "qwen36", "qwen36-think", "qwen4"];
 
 /// Resolve a (possibly aliased or blank) context key to a real key in `contexts`.
 ///
