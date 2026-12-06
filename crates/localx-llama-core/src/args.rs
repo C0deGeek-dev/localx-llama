@@ -18,7 +18,7 @@ pub const MAINLINE_KV_TYPES: &[&str] = &[
 /// KV cache types only the turbo forks register.
 pub const TURBO_KV_TYPES: &[&str] = &["turbo3", "turbo4"];
 /// MTP spec-type names (mainline canonical + fork aliases).
-pub const MTP_SPEC_TYPES: &[&str] = &["draft-mtp", "mtp", "nextn"];
+const MTP_SPEC_TYPES: &[&str] = &["draft-mtp", "mtp", "nextn"];
 
 fn mode_supports_turbo_kv(mode: Mode) -> bool {
     matches!(mode, Mode::Turboquant)
@@ -51,9 +51,10 @@ pub fn validate_spec_type(spec: &str, mode: Mode) -> Result<(), CoreError> {
     if spec.trim().is_empty() {
         return Ok(());
     }
-    let s = spec.to_ascii_lowercase();
-    if mode == Mode::Turboquant && MTP_SPEC_TYPES.contains(&s.as_str()) {
-        return Err(CoreError::SpecTypeUnsupported { spec: s });
+    if mode == Mode::Turboquant && is_mtp_spec(spec) {
+        return Err(CoreError::SpecTypeUnsupported {
+            spec: spec.to_ascii_lowercase(),
+        });
     }
     Ok(())
 }
