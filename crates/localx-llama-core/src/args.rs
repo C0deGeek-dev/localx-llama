@@ -355,6 +355,12 @@ pub struct LaunchParams {
     pub extra_args: Vec<String>,
 }
 
+/// Whether a spec-type names multi-token prediction (`draft-mtp` or a fork alias).
+#[must_use]
+pub fn is_mtp_spec(spec: &str) -> bool {
+    MTP_SPEC_TYPES.contains(&spec.trim().to_ascii_lowercase().as_str())
+}
+
 /// Whether a speculative-decoding type drafts from n-grams of the context
 /// (`ngram-mod`, `ngram-simple`, ...) rather than from a draft model or head.
 #[must_use]
@@ -497,8 +503,7 @@ fn placement_args(def: &ModelDef, p: &LaunchParams) -> Result<Vec<String>, CoreE
 /// Whether a spec-type drafts from a draft model or head (`draft-*`, or an
 /// MTP alias) and so can run with a resolved drafter.
 fn is_drafter_spec(spec: &str) -> bool {
-    let s = spec.trim().to_ascii_lowercase();
-    s.starts_with("draft-") || MTP_SPEC_TYPES.contains(&s.as_str())
+    spec.trim().to_ascii_lowercase().starts_with("draft-") || is_mtp_spec(spec)
 }
 
 /// Speculative-decoding arguments.
@@ -523,7 +528,7 @@ fn speculation_args(
         .as_deref()
         .filter(|path| !path.trim().is_empty());
     let requested = p.spec_draft_n_max.or(def.spec_draft_n_max);
-    let is_mtp = spec.is_some_and(|s| MTP_SPEC_TYPES.contains(&s.to_ascii_lowercase().as_str()));
+    let is_mtp = spec.is_some_and(is_mtp_spec);
     let drafting_off = requested == Some(0);
     let depth = requested
         .filter(|n| *n > 0)

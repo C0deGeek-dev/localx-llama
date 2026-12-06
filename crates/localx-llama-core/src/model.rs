@@ -188,6 +188,20 @@ pub struct ModelDef {
     pub description: Option<String>,
 }
 
+impl ModelDef {
+    /// Whether the model's MTP head is a separate file: an MTP `SpecType` with
+    /// a `DraftModule`. Such a head belongs to the model and loads on every
+    /// launch, unlike an opt-in drafter.
+    #[must_use]
+    pub fn has_separate_mtp_head(&self) -> bool {
+        self.draft_module.is_some()
+            && self
+                .spec_type
+                .as_deref()
+                .is_some_and(crate::args::is_mtp_spec)
+    }
+}
+
 /// The parser families the launcher knows how to map to samplers/templates.
 pub const KNOWN_PARSERS: &[&str] = &["none", "qwen3coder", "qwen36", "qwen36-think", "qwen4"];
 
@@ -377,6 +391,19 @@ mod tests {
             !plain.contains("Moe") && !plain.contains("SpecDraftNMax"),
             "{plain}"
         );
+    }
+
+    #[test]
+    fn only_an_mtp_spec_type_with_a_draft_module_is_a_separate_head() {
+        let mut d = def_with_contexts(&[("", 65536)]);
+        d.draft_module = Some("mtp-head.gguf".into());
+        assert!(!d.has_separate_mtp_head());
+        d.spec_type = Some("draft-simple".into());
+        assert!(!d.has_separate_mtp_head());
+        d.spec_type = Some(" Draft-MTP ".into());
+        assert!(d.has_separate_mtp_head());
+        d.draft_module = None;
+        assert!(!d.has_separate_mtp_head());
     }
 
     #[test]
